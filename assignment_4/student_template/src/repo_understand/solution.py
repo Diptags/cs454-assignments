@@ -238,7 +238,28 @@ _SKIP_DIRS = frozenset({
     "site-packages",
 })
 
-### ===== Separte function to collect facts from all files in the repo ===== ###
+### ===== Separate function to collect facts from all files in the repo ===== ###
+
+def _is_test_file(path: str, tree: ast.Module) -> bool:
+    """Static test-file heuristic: file name, test imports, or test defs."""
+    stem = path.rsplit("/", 1)[-1].removesuffix(".py")
+    if stem.startswith("test_") or stem.endswith("_test") or stem == "test":
+        return True
+    for node in ast.iter_child_nodes(tree):          # top level only
+        if isinstance(node, ast.Import):
+            if any(a.name in ("pytest", "unittest") for a in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and node.module.split(".")[0] in ("pytest", "unittest"):
+                return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                return True
+        elif isinstance(node, ast.ClassDef):
+            if any("TestCase" in _text(b) for b in node.bases):
+                return True
+    return False
+
 
 def collect_facts(repo_path: str) -> dict[str, FileFacts]:
     """Parse every .py file once.  Returns {relative_path: FileFacts}."""
@@ -299,6 +320,10 @@ class MyRepresentation(RepositoryRepresentation):
         self._build_call_graph()         # S3.1 – S3.5
         self._build_class_hierarchy()    # S5
         self._build_import_graph()       # S2.5
+        self._build_exception_index()    # S6
+        self._build_function_attr_index()  # S7, S8, S9, SE2
+        self._test_files = sorted(p for p, f in self._files.items()
+                                  if _is_test_file(p, f.tree))   # SE1
 
     # ------------------------------------------------------------------
     # Index builders (Step 3)
@@ -433,6 +458,67 @@ class MyRepresentation(RepositoryRepresentation):
                 if name.startswith("__") and name != "__init__.py":
                     continue                        # grader never counts __version__.py etc.
                 self._imports_graph[path].add(target)
+
+    def _build_exception_index(self) -> None:
+        """S6: exception name -> locations, plus bare excepts.
+
+            _handled_at["ValueError"] = {("src/requests/utils.py", 120), ...}
+        """
+        self._handled_at: dict[str, set[tuple[str, int]]] = defaultdict(set)
+        self._raised_at: dict[str, set[tuple[str, int]]] = defaultdict(set)
+        self._bare_excepts: set[tuple[str, int]] = set()
+
+        for path, facts in self._files.items():
+            for h in facts.handlers:
+                if h.types is None:
+                    self._bare_excepts.add((path, h.line))
+                else:
+                    for t in h.types:
+                        self._handled_at[t].add((path, h.line))
+            for r in facts.raises:
+                if r.exc is not None:
+                    self._raised_at[r.exc].add((path, r.line))
+
+        # Custom exceptions: a base name that looks like an exception.
+        self._custom_exceptions: set[str] = set()
+        for facts in self._files.values():
+            for c in facts.classes:
+                if any("Error" in b or "Exception" in b for b in c.bases):
+                    self._custom_exceptions.add(c.name)
+
+    def _build_function_attr_index(self) -> None:
+        """S7/S8/S9/SE2: group function and class names by their attributes.
+
+            _funcs_with_decorator["property"] = {"text", "content", ...}
+            _funcs_with_return["str"]         = {"get_full_url", ...}
+        """
+        self._funcs_with_decorator: dict[str, set[str]] = defaultdict(set)
+        self._classes_with_decorator: dict[str, set[str]] = defaultdict(set)
+        self._funcs_with_return: dict[str, set[str]] = defaultdict(set)
+        self._unannotated_funcs: set[str] = set()
+        self._async_funcs: set[str] = set()
+        self._undocumented_public: set[str] = set()
+
+        for facts in self._files.values():
+            for f in facts.funcs:
+                for d in f.decorators:
+                    self._funcs_with_decorator[d].add(f.name)
+                if f.returns is None:
+                    self._unannotated_funcs.add(f.name)
+                else:
+                    self._funcs_with_return[f.returns].add(f.name)
+                if f.is_async:
+                    self._async_funcs.add(f.name)
+                if not f.has_docstring and not f.name.startswith("_"):
+                    self._undocumented_public.add(f.name)
+            for c in facts.classes:
+                for d in c.decorators:
+                    self._classes_with_decorator[d].add(c.name)
+
+    @staticmethod
+    def _locations(pairs) -> list[dict]:
+        """{(file, line), ...} -> sorted [{"file": ..., "line": ...}, ...]"""
+        return [{"file": f, "line": l} for f, l in sorted(pairs)]
 
     @staticmethod
     def _bfs(graph: dict, start) -> set:
@@ -676,7 +762,7 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"exc": str}
         Returns sorted list of {"file": str, "line": int}.
         """
-        raise NotImplementedError
+        return self._locations(self._handled_at.get(params["exc"], ()))
 
     def _s6_2_raise_locations(self, params: dict) -> list[dict]:
         """All ``raise {exc}(...)`` locations.
@@ -684,21 +770,21 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"exc": str}
         Returns sorted list of {"file": str, "line": int}.
         """
-        raise NotImplementedError
+        return self._locations(self._raised_at.get(params["exc"], ()))
 
     def _s6_3_bare_excepts(self, params: dict) -> list[dict]:
         """All bare ``except:`` clauses.
 
         Returns sorted list of {"file": str, "line": int}.
         """
-        raise NotImplementedError
+        return self._locations(self._bare_excepts)
 
     def _s6_5_custom_exceptions(self, params: dict) -> list[str]:
         """Classes that inherit from an exception base class.
 
         Returns sorted list of class names.
         """
-        raise NotImplementedError
+        return sorted(self._custom_exceptions)
 
     # ── S7: Decorator Analysis ──────────────────────────────────────────
 
@@ -708,7 +794,7 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"decorator": str}
         Returns sorted list of function names.
         """
-        raise NotImplementedError
+        return sorted(self._funcs_with_decorator.get(params["decorator"], ()))
 
     def _s7_2_decorated_classes(self, params: dict) -> list[str]:
         """Classes decorated with ``{decorator}``.
@@ -716,19 +802,19 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"decorator": str}
         Returns sorted list of class names.
         """
-        raise NotImplementedError
+        return sorted(self._classes_with_decorator.get(params["decorator"], ()))
 
     def _s7_4_property_methods(self, params: dict) -> list[str]:
         """All ``@property`` methods.  Returns sorted list of names."""
-        raise NotImplementedError
+        return sorted(self._funcs_with_decorator.get("property", ()))
 
     def _s7_5a_staticmethods(self, params: dict) -> list[str]:
         """All ``@staticmethod`` methods.  Returns sorted list of names."""
-        raise NotImplementedError
+        return sorted(self._funcs_with_decorator.get("staticmethod", ()))
 
     def _s7_5b_classmethods(self, params: dict) -> list[str]:
         """All ``@classmethod`` methods.  Returns sorted list of names."""
-        raise NotImplementedError
+        return sorted(self._funcs_with_decorator.get("classmethod", ()))
 
     # ── S8: Type Annotations ────────────────────────────────────────────
 
@@ -738,20 +824,20 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"return_type": str}
         Returns sorted list of function names.
         """
-        raise NotImplementedError
+        return sorted(self._funcs_with_return.get(params["return_type"], ()))
 
     def _s8_3_unannotated(self, params: dict) -> list[str]:
         """Functions with no return-type annotation.
 
         Returns sorted list of function names.
         """
-        raise NotImplementedError
+        return sorted(self._unannotated_funcs)
 
     # ── S9: Control Flow ────────────────────────────────────────────────
 
     def _s9_3_async_functions(self, params: dict) -> list[str]:
         """All async functions/methods.  Returns sorted list of names."""
-        raise NotImplementedError
+        return sorted(self._async_funcs)
 
     # ── SE1: Test Coverage ──────────────────────────────────────────────
 
@@ -764,7 +850,7 @@ class MyRepresentation(RepositoryRepresentation):
         top-level ``import pytest`` / ``import unittest``, or the presence
         of ``test_`` functions / ``TestCase`` subclasses at module level.
         """
-        raise NotImplementedError
+        return list(self._test_files)
 
     # ── SE2: Documentation Quality ──────────────────────────────────────
 
@@ -777,4 +863,4 @@ class MyRepresentation(RepositoryRepresentation):
         HINT: check whether the first statement in each function body is a
         string literal (``ast.Expr`` containing ``ast.Constant(str)``).
         """
-        raise NotImplementedError
+        return sorted(self._undocumented_public)

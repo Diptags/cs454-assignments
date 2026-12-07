@@ -59,7 +59,7 @@ def main() -> None:
     try:
         rep.build(args.repo)
     except NotImplementedError:
-        print("[ERROR] build() belum diimplementasikan di solution.py")
+        print("[ERROR] build() is not implemented in solution.py")
         sys.exit(1)
     print(f"[INFO] build: {time.perf_counter() - t0:.2f}s")
 
