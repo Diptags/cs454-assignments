@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import os
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -143,9 +144,11 @@ class FactCollector(ast.NodeVisitor):
         return None
 
     def _current_class(self) -> str | None:
-        # only the *directly* enclosing scope counts for "is a method"
-        if self.scope and self.scope[-1][0] == "class":
-            return self.scope[-1][1]
+        # nearest enclosing class (a helper nested inside a method still
+        # belongs to that class – same rule the benchmark uses for S1.6)
+        for kind, name in reversed(self.scope):
+            if kind == "class":
+                return name
         return None
 
     # --- definitions --------------------------------------------------
@@ -287,10 +290,57 @@ class MyRepresentation(RepositoryRepresentation):
         """
         self._repo_path = repo_path
 
-        # Step 1 (Tahap 2): parse every file once and collect raw facts.
+        # Step 1 (Step 2): parse every file once and collect raw facts.
         self._files: dict[str, FileFacts] = collect_facts(repo_path)
 
-        # Step 2 (Tahap 3+): turn the facts into indexes / graphs.  TODO
+        # Step 2: turn the facts into indexes (lookup tables).
+        self._build_definition_index()   # S1
+        self._build_import_index()       # S2.1 – S2.4
+
+    # ------------------------------------------------------------------
+    # Index builders (Step 3)
+    #
+    # Each index is a dict "key → answer", so a query is one dict lookup
+    # instead of scanning every fact (what NaiveBaseline does).
+    # ------------------------------------------------------------------
+
+    def _build_definition_index(self) -> None:
+        # name → files where a function / class with that name is defined
+        self._func_files: dict[str, set[str]] = defaultdict(set)
+        self._class_files: dict[str, set[str]] = defaultdict(set)
+        # file → names defined in it
+        self._funcs_in_file: dict[str, set[str]] = defaultdict(set)
+        self._classes_in_file: dict[str, set[str]] = defaultdict(set)
+        # (file, class) → method names
+        self._methods_of: dict[tuple[str, str], set[str]] = defaultdict(set)
+
+        for path, facts in self._files.items():
+            for fn in facts.funcs:
+                self._func_files[fn.name].add(path)
+                self._funcs_in_file[path].add(fn.name)
+                if fn.cls is not None:
+                    self._methods_of[(path, fn.cls)].add(fn.name)
+            for c in facts.classes:
+                self._class_files[c.name].add(path)
+                self._classes_in_file[path].add(c.name)
+
+    def _build_import_index(self) -> None:
+        # `import X [as Y]`            module X → files
+        self._import_files: dict[str, set[str]] = defaultdict(set)
+        # `from X import ...`          module X → files
+        self._from_files: dict[str, set[str]] = defaultdict(set)
+        # `from X import N`            (X, N)   → files
+        self._from_name_files: dict[tuple[str, str], set[str]] = defaultdict(set)
+
+        for path, facts in self._files.items():
+            for imp in facts.imports:
+                self._import_files[imp.module].add(path)
+            for fi in facts.from_imports:
+                # "from .models import x" is stored under "models" (as written,
+                # dots dropped) – this matches how the benchmark asks.
+                mod = fi.module or ""
+                self._from_files[mod].add(path)
+                self._from_name_files[(mod, fi.name)].add(path)
 
     # ------------------------------------------------------------------
     # Query phase – called once per question, must finish within 10 s
@@ -367,25 +417,27 @@ class MyRepresentation(RepositoryRepresentation):
 
         Returns a single ``str`` (repo-relative path) or ``None``.
         """
-        raise NotImplementedError
+        files = self._func_files.get(params["func"])
+        return min(files) if files else None   # benchmark only asks unique names
 
     def _s1_2_class_file(self, params: dict) -> str | None:
         """Return the file path where class ``params["cls"]`` is defined."""
-        raise NotImplementedError
+        files = self._class_files.get(params["cls"])
+        return min(files) if files else None
 
     def _s1_4_functions_in_file(self, params: dict) -> list[str]:
         """Return sorted list of all function names defined in ``params["file"]``."""
-        raise NotImplementedError
+        return sorted(self._funcs_in_file.get(params["file"], ()))
 
     def _s1_5_classes_in_file(self, params: dict) -> list[str]:
         """Return sorted list of all class names defined in ``params["file"]``."""
-        raise NotImplementedError
+        return sorted(self._classes_in_file.get(params["file"], ()))
 
     def _s1_6_methods_of_class(self, params: dict) -> list[str]:
         """Return sorted list of method names in class ``params["cls"]``
         (as defined in file ``params["file"]``).
         """
-        raise NotImplementedError
+        return sorted(self._methods_of.get((params["file"], params["cls"]), ()))
 
     # ── S2: Import Analysis ─────────────────────────────────────────────
 
@@ -395,28 +447,31 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"module": str}
         Returns sorted list of file paths.
         """
-        raise NotImplementedError
+        return sorted(self._import_files.get(params["module"], ()))
 
     def _s2_2_from_import(self, params: dict) -> list[str]:
         """Files using ``from {module} import ...``.
 
         params: {"module": str}
         """
-        raise NotImplementedError
+        return sorted(self._from_files.get(params["module"], ()))
 
     def _s2_3_specific_name_import(self, params: dict) -> list[str]:
         """Files importing ``{name}`` from ``{module}``.
 
         params: {"module": str, "name": str}
         """
-        raise NotImplementedError
+        key = (params["module"], params["name"])
+        return sorted(self._from_name_files.get(key, ()))
 
     def _s2_4_import_any_alias(self, params: dict) -> list[str]:
         """Files that import ``{module}`` under any alias.
 
         params: {"module": str}
         """
-        raise NotImplementedError
+        # `import numpy as np` is stored under "numpy", so the alias is
+        # already irrelevant for the lookup.
+        return sorted(self._import_files.get(params["module"], ()))
 
     # ── S3: Call Graph ──────────────────────────────────────────────────
 
