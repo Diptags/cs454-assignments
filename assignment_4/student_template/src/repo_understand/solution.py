@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import ast
 import os
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -296,6 +296,7 @@ class MyRepresentation(RepositoryRepresentation):
         # Step 2: turn the facts into indexes (lookup tables).
         self._build_definition_index()   # S1
         self._build_import_index()       # S2.1 – S2.4
+        self._build_call_graph()         # S3.1 – S3.5
 
     # ------------------------------------------------------------------
     # Index builders (Step 3)
@@ -342,6 +343,34 @@ class MyRepresentation(RepositoryRepresentation):
                 self._from_files[mod].add(path)
                 self._from_name_files[(mod, fi.name)].add(path)
 
+    def _build_call_graph(self) -> None:
+        """Call graph keyed by *simple function names*.
+
+        A call ``obj.send()`` inside ``def run`` gives the edge run → send.
+        Names are not resolved to a specific definition (we can't know the
+        type of ``obj`` statically); the benchmark uses the same rule.
+        """
+        # callee name → every call location  (S3.1)
+        self._call_sites: dict[str, set[tuple[str, int]]] = defaultdict(set)
+        # callee → callers   (reverse edges, S3.2)
+        self._callers_of: dict[str, set[str]] = defaultdict(set)
+        # caller → callees, only repo-defined callees   (forward edges, S3.3/S3.4)
+        self._callees_of: dict[str, set[str]] = defaultdict(set)
+        # (caller, callee) → files containing such a call  (S3.5)
+        self._call_pair_files: dict[tuple[str, str], set[str]] = defaultdict(set)
+
+        repo_funcs = self._func_files.keys()      # names defined in the repo
+
+        for path, facts in self._files.items():
+            for c in facts.calls:
+                self._call_sites[c.callee].add((path, c.line))
+                if c.caller is None:              # module-level call: no caller
+                    continue
+                self._callers_of[c.callee].add(c.caller)
+                self._call_pair_files[(c.caller, c.callee)].add(path)
+                if c.callee in repo_funcs:
+                    self._callees_of[c.caller].add(c.callee)
+
     # ------------------------------------------------------------------
     # Query phase – called once per question, must finish within 10 s
     # ------------------------------------------------------------------
@@ -370,6 +399,7 @@ class MyRepresentation(RepositoryRepresentation):
             "S3.1":  self._s3_1_call_sites,
             "S3.2":  self._s3_2_direct_callers,
             "S3.3":  self._s3_3_direct_callees,
+            "S3.4":  self._s3_4_transitive_callees,     # HARD – transitive
             "S3.5":  self._s3_5_call_from_to_files,
             # ── S5: Class Hierarchy ─────────────────────────────────────
             "S5.1":  self._s5_1_direct_bases,
@@ -481,7 +511,8 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"func": str}
         Returns sorted list of {"file": str, "line": int}.
         """
-        raise NotImplementedError
+        sites = sorted(self._call_sites.get(params["func"], ()))
+        return [{"file": f, "line": line} for f, line in sites]
 
     def _s3_2_direct_callers(self, params: dict) -> list[str]:
         """Functions that contain a direct call to ``{func}``.
@@ -489,7 +520,7 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"func": str}
         Returns sorted list of function names.
         """
-        raise NotImplementedError
+        return sorted(self._callers_of.get(params["func"], ()))
 
     def _s3_3_direct_callees(self, params: dict) -> list[str]:
         """Repo-defined functions that ``{func}`` directly calls.
@@ -497,7 +528,25 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"func": str}
         Returns sorted list of function names.
         """
-        raise NotImplementedError
+        return sorted(self._callees_of.get(params["func"], ()))
+
+    def _s3_4_transitive_callees(self, params: dict) -> list[str]:
+        """Repo-defined functions reachable from ``{func}`` at any depth.
+
+        BFS over the forward call graph; ``seen`` stops infinite loops on
+        recursion / cycles.  The start function itself is not reported.
+        """
+        start = params["func"]
+        seen: set[str] = set()
+        queue = deque([start])
+        while queue:
+            current = queue.popleft()
+            for nxt in self._callees_of.get(current, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        seen.discard(start)
+        return sorted(seen)
 
     def _s3_5_call_from_to_files(self, params: dict) -> list[str]:
         """Files containing an explicit call from ``{caller}`` to ``{callee}``.
@@ -505,7 +554,8 @@ class MyRepresentation(RepositoryRepresentation):
         params: {"caller": str, "callee": str}
         Returns sorted list of file paths.
         """
-        raise NotImplementedError
+        key = (params["caller"], params["callee"])
+        return sorted(self._call_pair_files.get(key, ()))
 
     # ── S5: Class Hierarchy ─────────────────────────────────────────────
 
