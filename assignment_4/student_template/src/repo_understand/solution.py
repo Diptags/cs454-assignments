@@ -19,9 +19,245 @@ Good luck!
 
 from __future__ import annotations
 
+import ast
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .representation import RepositoryRepresentation
+
+
+# ======================================================================
+# Facts: one small record per "thing" we find in the code
+# ======================================================================
+
+@dataclass
+class FuncInfo:
+    name: str                 # simple name, e.g. "send"
+    qualname: str             # e.g. "Session.send" or "outer.inner"
+    file: str
+    line: int
+    cls: str | None           # enclosing class (None = not a method)
+    decorators: list[str]     # as written in source, e.g. ["property"]
+    returns: str | None       # return annotation as text, None = missing
+    is_async: bool
+    has_docstring: bool
+
+
+@dataclass
+class ClassInfo:
+    name: str
+    qualname: str
+    file: str
+    line: int
+    bases: list[str]          # as written, e.g. ["RequestException"]
+    decorators: list[str]
+
+
+@dataclass
+class ImportInfo:            # import X [as Y]
+    module: str
+    asname: str | None
+    file: str
+    line: int
+
+
+@dataclass
+class FromImportInfo:        # from [.]X import name [as Y]
+    module: str | None        # None for "from . import x"
+    name: str
+    asname: str | None
+    level: int                # number of leading dots
+    file: str
+    line: int
+
+
+@dataclass
+class CallInfo:
+    callee: str               # simple name: f() -> "f", obj.f() -> "f"
+    caller: str | None        # enclosing function name (None = module level)
+    file: str
+    line: int
+
+
+@dataclass
+class HandlerInfo:
+    types: list[str] | None   # None = bare "except:"
+    file: str
+    line: int
+
+
+@dataclass
+class RaiseInfo:
+    exc: str | None           # "ValueError" for raise ValueError(...)
+    file: str
+    line: int
+
+
+@dataclass
+class FileFacts:
+    """Everything one file contributes."""
+    path: str
+    tree: ast.Module
+    funcs: list[FuncInfo] = field(default_factory=list)
+    classes: list[ClassInfo] = field(default_factory=list)
+    imports: list[ImportInfo] = field(default_factory=list)
+    from_imports: list[FromImportInfo] = field(default_factory=list)
+    calls: list[CallInfo] = field(default_factory=list)
+    handlers: list[HandlerInfo] = field(default_factory=list)
+    raises: list[RaiseInfo] = field(default_factory=list)
+
+
+def _text(node: ast.AST) -> str:
+    """Turn an AST node back into source text."""
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return "<unknown>"
+
+
+# ======================================================================
+# The visitor: walks one file's tree, remembering where it is (scope)
+# ======================================================================
+
+class FactCollector(ast.NodeVisitor):
+    """Collect facts from one file.
+
+    ``self.scope`` is the "where am I right now" stack, e.g.
+    [("class", "Session"), ("func", "send")] while inside Session.send.
+    """
+
+    def __init__(self, facts: FileFacts) -> None:
+        self.f = facts
+        self.scope: list[tuple[str, str]] = []
+
+    # --- helpers about the current position --------------------------
+    def _qual(self, name: str) -> str:
+        return ".".join([n for _, n in self.scope] + [name])
+
+    def _current_func(self) -> str | None:
+        for kind, name in reversed(self.scope):
+            if kind == "func":
+                return name
+        return None
+
+    def _current_class(self) -> str | None:
+        # only the *directly* enclosing scope counts for "is a method"
+        if self.scope and self.scope[-1][0] == "class":
+            return self.scope[-1][1]
+        return None
+
+    # --- definitions --------------------------------------------------
+    def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        body0 = node.body[0] if node.body else None
+        self.f.funcs.append(FuncInfo(
+            name=node.name,
+            qualname=self._qual(node.name),
+            file=self.f.path,
+            line=node.lineno,
+            cls=self._current_class(),
+            decorators=[_text(d) for d in node.decorator_list],
+            returns=_text(node.returns) if node.returns else None,
+            is_async=isinstance(node, ast.AsyncFunctionDef),
+            has_docstring=(
+                isinstance(body0, ast.Expr)
+                and isinstance(body0.value, ast.Constant)
+                and isinstance(body0.value.value, str)
+            ),
+        ))
+        self.scope.append(("func", node.name))   # go in
+        self.generic_visit(node)                 # visit everything inside
+        self.scope.pop()                         # come back out
+
+    visit_FunctionDef = _visit_func
+    visit_AsyncFunctionDef = _visit_func
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self.f.classes.append(ClassInfo(
+            name=node.name,
+            qualname=self._qual(node.name),
+            file=self.f.path,
+            line=node.lineno,
+            bases=[_text(b) for b in node.bases],
+            decorators=[_text(d) for d in node.decorator_list],
+        ))
+        self.scope.append(("class", node.name))
+        self.generic_visit(node)
+        self.scope.pop()
+
+    # --- imports ------------------------------------------------------
+    def visit_Import(self, node: ast.Import) -> None:
+        for a in node.names:
+            self.f.imports.append(ImportInfo(a.name, a.asname, self.f.path, node.lineno))
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for a in node.names:
+            self.f.from_imports.append(FromImportInfo(
+                node.module, a.name, a.asname, node.level or 0,
+                self.f.path, node.lineno,
+            ))
+
+    # --- calls --------------------------------------------------------
+    def visit_Call(self, node: ast.Call) -> None:
+        fn = node.func
+        callee = (fn.id if isinstance(fn, ast.Name)
+                  else fn.attr if isinstance(fn, ast.Attribute)
+                  else None)
+        if callee:
+            self.f.calls.append(CallInfo(callee, self._current_func(),
+                                         self.f.path, node.lineno))
+        self.generic_visit(node)   # calls can contain calls: f(g(x))
+
+    # --- exceptions ---------------------------------------------------
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type is None:
+            types = None
+        elif isinstance(node.type, ast.Tuple):
+            types = [_text(e) for e in node.type.elts]
+        else:
+            types = [_text(node.type)]
+        self.f.handlers.append(HandlerInfo(types, self.f.path, node.lineno))
+        self.generic_visit(node)
+
+    def visit_Raise(self, node: ast.Raise) -> None:
+        exc = None
+        if node.exc is not None:
+            target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+            exc = _text(target)
+        self.f.raises.append(RaiseInfo(exc, self.f.path, node.lineno))
+        self.generic_visit(node)
+
+
+_SKIP_DIRS = frozenset({
+    ".git", "__pycache__", ".venv", "venv", "env", ".env", "node_modules",
+    ".tox", "dist", "build", ".eggs", ".mypy_cache", ".pytest_cache",
+    "site-packages",
+})
+
+### ===== Separte function to collect facts from all files in the repo ===== ###
+
+def collect_facts(repo_path: str) -> dict[str, FileFacts]:
+    """Parse every .py file once.  Returns {relative_path: FileFacts}."""
+    root = os.path.abspath(repo_path)
+    result: dict[str, FileFacts] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames
+                             if d not in _SKIP_DIRS and not d.startswith("."))
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            abs_path = os.path.join(dirpath, fn)
+            rel = os.path.relpath(abs_path, root).replace(os.sep, "/")
+            try:
+                src = Path(abs_path).read_text(encoding="utf-8", errors="replace")
+                tree = ast.parse(src, filename=rel)
+            except SyntaxError:
+                continue
+            facts = FileFacts(path=rel, tree=tree)
+            FactCollector(facts).visit(tree)
+            result[rel] = facts
+    return result
 
 
 class MyRepresentation(RepositoryRepresentation):
@@ -51,10 +287,10 @@ class MyRepresentation(RepositoryRepresentation):
         """
         self._repo_path = repo_path
 
-        # ----------------------------------------------------------------
-        # TODO: replace the line below with your implementation.
-        # ----------------------------------------------------------------
-        raise NotImplementedError("Implement build() in solution.py")
+        # Step 1 (Tahap 2): parse every file once and collect raw facts.
+        self._files: dict[str, FileFacts] = collect_facts(repo_path)
+
+        # Step 2 (Tahap 3+): turn the facts into indexes / graphs.  TODO
 
     # ------------------------------------------------------------------
     # Query phase – called once per question, must finish within 10 s
