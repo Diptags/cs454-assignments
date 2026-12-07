@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# pytest
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Example repository from the course (has its own .git)
+example_repo/
+
+# Generated benchmark output
+answers*.json
