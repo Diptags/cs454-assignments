@@ -16,3 +16,6 @@ example_repo/
 
 # Generated benchmark output
 answers*.json
+
+# keep the submitted answers
+!submission/**/answers.json
