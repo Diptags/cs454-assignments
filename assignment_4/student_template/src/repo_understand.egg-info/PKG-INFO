@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: repo-understand
+Version: 0.1.0
+Summary: CS454 – Repository Understanding Assignment
+Requires-Python: >=3.11
+Requires-Dist: flask>=3.0
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repo-understand"
+version = "0.1.0"
+description = "CS454 – Repository Understanding Assignment"
+requires-python = ">=3.11"
+dependencies = [
+    "flask>=3.0",          # dev server only
+    # anthropic>=0.25      # uncomment if you use LLMs for semantic questions
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
