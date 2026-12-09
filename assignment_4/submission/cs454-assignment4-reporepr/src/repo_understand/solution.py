@@ -442,21 +442,20 @@ class MyRepresentation(RepositoryRepresentation):
 
             targets = [i.module for i in facts.imports]
             for fi in facts.from_imports:
-                if fi.module is None:               # `from . import X`: grader adds no edge
-                    continue
-                if fi.level:                        # `from .models import X`
+                if fi.level:                        # relative: resolve against package
                     base = pkg[: len(pkg) - (fi.level - 1)]
-                    targets.append(".".join(base + [fi.module]))
+                    mod = ".".join(base + ([fi.module] if fi.module else []))
                 else:                               # `from requests.models import X`
-                    targets.append(fi.module)
+                    mod = fi.module
+                # `from . import certs` / `from pkg import submodule` -> the
+                # submodule file; otherwise the module named after `from`
+                sub = f"{mod}.{fi.name}" if mod else fi.name
+                targets.append(sub if sub in mod_to_file else mod)
 
             for mod in targets:
                 target = mod_to_file.get(mod)
                 if target is None or target == path:
                     continue
-                name = target.rsplit("/", 1)[-1]
-                if name.startswith("__") and name != "__init__.py":
-                    continue                        # grader never counts __version__.py etc.
                 self._imports_graph[path].add(target)
 
     def _build_exception_index(self) -> None:
@@ -479,12 +478,24 @@ class MyRepresentation(RepositoryRepresentation):
                 if r.exc is not None:
                     self._raised_at[r.exc].add((path, r.line))
 
-        # Custom exceptions: a base name that looks like an exception.
+        # Custom exceptions: repo classes whose base is a builtin exception
+        # or (transitively) another exception class, e.g. ReadTimeout(Timeout).
+        import builtins
+        known = {n for n, v in vars(builtins).items()
+                 if isinstance(v, type) and issubclass(v, BaseException)}
+        classes = [c for f in self._files.values() for c in f.classes]
         self._custom_exceptions: set[str] = set()
-        for facts in self._files.values():
-            for c in facts.classes:
-                if any("Error" in b or "Exception" in b for b in c.bases):
+        changed = True
+        while changed:
+            changed = False
+            for c in classes:
+                if c.name in self._custom_exceptions:
+                    continue
+                if any(b.rsplit(".", 1)[-1] in known or "Error" in b or "Exception" in b
+                       for b in c.bases):
                     self._custom_exceptions.add(c.name)
+                    known.add(c.name)
+                    changed = True
 
     def _build_function_attr_index(self) -> None:
         """S7/S8/S9/SE2: group function and class names by their attributes.
